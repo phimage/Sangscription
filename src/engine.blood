@@ -1,0 +1,132 @@
+/// Loading models and turning decoded audio into timed words.
+namespace sangscription
+
+pub struct Engine {
+    models: Vec<Models>,
+    /// `langs[i]` is served by `models[owner[i]]`.
+    langs: Vec<str>,
+    owner: Vec<u64>,
+    lid: Option<Lid>,
+    default_language: str,
+    /// Empty when requests need no key.
+    api_key: str,
+}
+
+pub struct SetupError { why: str }
+
+@derive(std.Json)
+pub struct Word { text: str, start: f64, end: f64 }
+
+pub struct Transcript { language: str, words: Vec<Word> }
+
+priv fn c_text(bytes: [u8]) -> str {
+    let end = std.bytes.find_byte(bytes, 0, bytes.len(), 0)
+    std.text.from_utf8_lossy(bytes[0..end])
+}
+
+/// Loads every `*.tzf` in `dir`, with `silero_vad.onnx` and, when present, `tinylid.bin` and `tinypar.tpar`.
+pub fn Engine.open(dir: str, default_language: str, threads: u64) -> Engine needs { Tiny, std.sys.Fs } fails { SetupError, std.sys.IoError } {
+    let vad = std.path.join(dir, "silero_vad.onnx")
+    if !std.sys.Fs.exists(vad)? { fail SetupError { why: "$vad is missing (run sangscription-models)" } }
+    let engine = Engine { models: [], langs: [], owner: [], lid: .None, default_language: default_language.clone(), api_key: "" }
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.name.ends_with(".tzf") { names.push(entry.name.clone()) }
+    }
+    names.sort()
+    for name in names {
+        provide { std.mem.Arena } {
+            let err = Vec.filled<u8>(512, 0)
+            let path = std.path.join(dir, name)
+            let loaded = try {
+                Tiny.load_file(std.ffi.CStr.from_str(path)?, std.ffi.CStr.from_str(vad)?, mut err)
+            } catch { std.Malformed { .. } => .None }
+            let .Some(m) = loaded else { fail SetupError { why: "cannot load $path: ${c_text(err)}" } }
+            Tiny.set_threads(m, threads.to_u32())
+            let para = std.path.join(dir, "tinypar.tpar")
+            if std.sys.Fs.exists(para)? {
+                let ok = try { Tiny.set_para_file(m, std.ffi.CStr.from_str(para)?, mut err) } catch { std.Malformed { .. } => 0 }
+                if ok != 1 { fail SetupError { why: "cannot load $para: ${c_text(err)}" } }
+            }
+            for i in 0..Tiny.lang_count(m).to_u64() {
+                if Tiny.lang(m, i.to_u32()) is .Some(code) {
+                    let text: Option<str> = try code.to_str()
+                    let .Some(name) = move text else { fail SetupError { why: "$path names a language that is not UTF-8" } }
+                    engine.langs.push(move name)
+                    engine.owner.push(engine.models.len())
+                }
+            }
+            engine.models.push(m)
+        }
+    }
+    if engine.models.len() == 0 { fail SetupError { why: "no .tzf model in $dir (run sangscription-models)" } }
+    let lid_path = std.path.join(dir, "tinylid.bin")
+    if std.sys.Fs.exists(lid_path)? {
+        let data = std.sys.Fs.read(lid_path)?
+        let voice = std.sys.Fs.read(vad)?
+        if Tiny.lid_load(data) is .Some(lid) {
+            if Tiny.lid_set_vad(lid, voice) == 0 { engine.lid = .Some(lid) }
+        }
+    }
+    engine
+}
+
+/// The index in `langs` for a requested code, ignoring ASCII case.
+pub fn Engine.find(engine: Engine, code: str) -> Option<u64> {
+    for i in 0..engine.langs.len() {
+        if std.text.eq_ignore_ascii_case(engine.langs[i], code) { return .Some(i) }
+    }
+    .None
+}
+
+/// Picks the spoken language among those the loaded models know.
+pub fn Engine.detect(engine: Engine, pcm: [f32]) -> str needs { Tiny } {
+    let fallback = if engine.default_language.is_empty() { engine.langs[0].clone() } else { engine.default_language.clone() }
+    let .Some(lid) = engine.lid else { return fallback }
+    if pcm.len() == 0 { return fallback }
+    let out = Vec.filled<u8>(32, 0)
+    let probability: f32 = 0.0
+    provide { std.mem.Arena } {
+        let wanted = std.text.join(engine.langs, ",")
+        let found = try {
+            Tiny.lid_detect(lid, pcm, std.ffi.CStr.from_str(wanted)?, mut out, mut probability)
+        } catch { std.Malformed { .. } => 0 }
+        if found == 1 { c_text(out) } else { fallback }
+    }
+}
+
+priv fn drain(run: FileRun, mut words: Vec<Word>) needs { Tiny } {
+    while Tiny.file_next(run) is .Some(json) {
+        let text = try { json.to_str()? } catch { std.Malformed { .. } => "[]" }
+        let pieces: Vec<Word> = try { std.json.decode<Vec<Word>>(text)? } catch { std.json.Bad { .. } => [] }
+        for w in move pieces { words.push(move w) }
+    }
+}
+
+pub fn Engine.transcribe(engine: Engine, pcm: [f32], language: str) -> Transcript needs { Tiny } fails { SetupError } {
+    let code = if language.is_empty() { engine.detect(pcm) } else { language.clone() }
+    let .Some(at) = engine.find(code) else {
+        fail SetupError { why: "language '$code' is not available; loaded: ${std.text.join(engine.langs, ", ")}" }
+    }
+    let words: Vec<Word> = []
+    provide { std.mem.Arena } {
+        let err = Vec.filled<u8>(512, 0)
+        let made = try {
+            Tiny.file_new(engine.models[engine.owner[at]], std.ffi.CStr.from_str(engine.langs[at])?, 0, mut err)
+        } catch { std.Malformed { .. } => .None }
+        let .Some(run) = made else { fail SetupError { why: c_text(err) } }
+        defer Tiny.file_free(run)
+        // 10 s at a time keeps the library's sliding window small.
+        let step: u64 = 160000
+        let from: u64 = 0
+        while from < pcm.len() {
+            let to = std.num.min(from + step, pcm.len())
+            Tiny.file_push(run, pcm[from..to])
+            drain(run, mut words)
+            from = to
+        }
+        Tiny.file_finish(run)
+        drain(run, mut words)
+    }
+    Transcript { language: engine.langs[at].clone(), words }
+}

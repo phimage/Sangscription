@@ -1,0 +1,103 @@
+/// Sangscription: an OpenAI-compatible transcription server on top of tinyasr.
+namespace sangscription
+
+struct Args {
+    host: str,
+    port: u64,
+    models: str,
+    language: str,
+    threads: u64,
+    max_upload_mb: u64,
+}
+
+priv struct BadArgs { why: str }
+
+const USAGE: str = "usage: sangscription [--host 127.0.0.1] [--port 8000] [--models DIR] [--language CODE] [--threads 4] [--max-upload-mb 25]\nSet SANGSCRIPTION_API_KEY to require 'Authorization: Bearer <key>'."
+
+priv fn number(flag: str, value: str, low: u64, high: u64) -> u64 fails { BadArgs } {
+    let n = std.num.parse_u64(value) catch { _ => fail BadArgs { why: "$flag needs a number" } }
+    if n < low || n > high { fail BadArgs { why: "$flag must be between $low and $high" } }
+    n
+}
+
+priv fn parse_args(argv: [str]) -> Args fails { BadArgs } {
+    let args = Args { host: "127.0.0.1", port: 8000, models: "", language: "", threads: 4, max_upload_mb: 25 }
+    let i: u64 = 0
+    while i < argv.len() {
+        let flag = argv[i].clone()
+        if i + 1 >= argv.len() { fail BadArgs { why: "$flag needs a value, or is unknown" } }
+        let value = argv[i + 1].clone()
+        if flag == "--host" { args.host = move value }
+        else if flag == "--port" { args.port = number(flag, value, 1, 65535)? }
+        else if flag == "--models" { args.models = move value }
+        else if flag == "--language" { args.language = move value }
+        else if flag == "--threads" { args.threads = number(flag, value, 1, 64)? }
+        else if flag == "--max-upload-mb" { args.max_upload_mb = number(flag, value, 1, 2048)? }
+        else { fail BadArgs { why: "unknown option $flag" } }
+        i += 2
+    }
+    args
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Tiny } {
+        let argv = std.os.args()
+        if argv.len() == 1 && (argv[0] == "--help" || argv[0] == "-h") {
+            std.sys.Stdio.eprintln(USAGE)
+            return 0
+        }
+        let parsed = try parse_args(argv)
+        let args = match move parsed {
+            .Ok(a) => a,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("sangscription: ${e.why}\n$USAGE")
+                return 2
+            },
+        }
+        try { run(args)?; 0 } catch {
+            SetupError { why } => {
+                std.sys.Stdio.eprintln("sangscription: $why")
+                1
+            },
+            BadArgs { why } => {
+                std.sys.Stdio.eprintln("sangscription: $why")
+                2
+            },
+            e => {
+                std.sys.Stdio.eprintln("sangscription: I/O or routing error (is port ${args.port} already in use?)")
+                1
+            },
+        }
+    }
+}
+
+/// `$SANGSCRIPTION_MODELS`, else `./models` when it holds models, else the folder
+/// `sangscription-models` downloads to.
+priv fn default_models() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Env.var("SANGSCRIPTION_MODELS") is .Some(dir) { return dir }
+    if std.sys.Fs.exists("models/silero_vad.onnx")? { return "models" }
+    let data = std.sys.Env.var("XDG_DATA_HOME") ?? std.path.join(std.sys.Env.var("HOME") ?? ".", ".local/share")
+    std.path.join(data, "sangscription/models")
+}
+
+priv fn run(args: Args) needs { Tiny, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SetupError, BadArgs, std.sys.IoError, http.RouteConflict } {
+    let addr: u32 = if args.host == "127.0.0.1" || args.host == "localhost" { http.LOOPBACK }
+        else if args.host == "0.0.0.0" { http.ANY_ADDR }
+        else { fail BadArgs { why: "--host must be 127.0.0.1 or 0.0.0.0" } }
+    let api_key = std.sys.Env.var("SANGSCRIPTION_API_KEY") ?? ""
+    let models = if args.models.is_empty() { default_models()? } else { args.models.clone() }
+    let engine = Engine.open(models, args.language, args.threads)?
+    engine.api_key = move api_key
+    if !args.language.is_empty() && engine.find(args.language) is .None {
+        fail SetupError { why: "--language ${args.language} is not in the loaded models" }
+    }
+    std.sys.Stdio.eprintln("sangscription: languages ${std.text.join(engine.langs, ", ")}")
+    std.sys.Stdio.eprintln("sangscription: listening on http://${args.host}:${args.port}")
+    let options = http.ServeOptions {
+        addr,
+        config: http.Config { max_body: args.max_upload_mb * 1048576, idle_ms: 120000 },
+    }
+    provide { Api(engine) } {
+        http.serve_with(args.port.to_u16(), options, { _ => http.TickAction.Continue })?
+    }
+}

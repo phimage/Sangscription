@@ -1,0 +1,99 @@
+/// A small multipart/form-data reader. Parts are spans into the request body, so audio is not copied.
+namespace sangscription
+
+pub struct Part {
+    name: str,
+    filename: str,
+    start: u64,
+    end: u64,
+}
+
+pub struct BadForm { why: str }
+
+/// The boundary of a `multipart/form-data` content type.
+pub fn boundary_of(content_type: str) -> Option<str> {
+    if !std.text.ascii_lower_str(content_type).starts_with("multipart/form-data") { return .None }
+    for piece in content_type.split(";") {
+        let p = piece.trim().clone()
+        if std.text.ascii_lower_str(p).starts_with("boundary=") {
+            let b = unquote(p[9..p.len()])
+            if b.is_empty() || b.len() > 200 { return .None }
+            return .Some(b)
+        }
+    }
+    .None
+}
+
+priv fn unquote(s: str) -> str {
+    let out = ""
+    for piece in s.split("\"") { out.push(piece) }
+    out
+}
+
+/// The value of `key="..."` in a Content-Disposition line.
+priv fn quoted(line: str, key: str) -> str {
+    for piece in line.split(";") {
+        let p = piece.trim().clone()
+        if p.starts_with(key) && p.len() > key.len() && p.byte(key.len()) == '=' {
+            return unquote(p[key.len() + 1..p.len()])
+        }
+    }
+    ""
+}
+
+pub fn parse_multipart(body: [u8], boundary: str) -> Vec<Part> fails { BadForm } {
+    let first = "--$boundary"
+    let next = "\r\n--$boundary"
+    let n = body.len()
+    let at = std.bytes.find(body, 0, n, std.bytes.of_str(first))
+    if at == n { fail BadForm { why: "multipart boundary not found" } }
+    at += first.len()
+    let parts: Vec<Part> = []
+    while true {
+        // "--" after a boundary closes the body.
+        if at + 2 <= n && body[at] == '-' && body[at + 1] == '-' { break }
+        if at + 2 > n || body[at] != '\r' || body[at + 1] != '\n' { fail BadForm { why: "malformed multipart boundary" } }
+        let head_at = at + 2
+        let head_end = std.bytes.find(body, head_at, n, std.bytes.of_str("\r\n\r\n"))
+        if head_end == n || head_end - head_at > 4096 { fail BadForm { why: "malformed multipart headers" } }
+        let head = std.text.from_utf8_lossy(body[head_at..head_end])
+        let name = ""
+        let filename = ""
+        for line in head.split("\r\n") {
+            let l = line.clone()
+            if std.text.ascii_lower_str(l).starts_with("content-disposition:") {
+                name = quoted(l, "name")
+                filename = quoted(l, "filename")
+            }
+        }
+        let start = head_end + 4
+        let end = std.bytes.find(body, start, n, std.bytes.of_str(next))
+        if end == n { fail BadForm { why: "multipart body is truncated" } }
+        parts.push(Part { name, filename, start, end })
+        if parts.len() > 64 { fail BadForm { why: "too many multipart parts" } }
+        at = end + next.len()
+    }
+    parts
+}
+
+test "boundary is read from the content type" {
+    assert boundary_of("multipart/form-data; boundary=abc") == .Some("abc")
+    assert boundary_of("Multipart/Form-Data; charset=utf-8; boundary=\"a b\"") == .Some("a b")
+    assert boundary_of("application/json") == .None
+}
+
+test "fields and file are split" {
+    let body = std.bytes.of_str("--X\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nen\r\n--X\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\nRI\r\nFF\r\n--X--\r\n")
+    let parts = parse_multipart(body, "X")?
+    assert parts.len() == 2
+    assert parts[0].name == "language"
+    assert std.text.from_utf8_lossy(body[parts[0].start..parts[0].end]) == "en"
+    assert parts[1].filename == "a.wav"
+    assert std.text.from_utf8_lossy(body[parts[1].start..parts[1].end]) == "RI\r\nFF"
+}
+
+test "a truncated body is refused" {
+    let body = std.bytes.of_str("--X\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nvalue")
+    let refused = try { parse_multipart(body, "X")?.len(); false } catch { BadForm { .. } => true }
+    assert refused
+}

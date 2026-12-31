@@ -1,0 +1,90 @@
+/// The HTTP surface: OpenAI's /v1/audio/transcriptions, /v1/models and /health.
+namespace sangscription
+
+pub layer Api(engine: view Engine): http.App needs { Tiny, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 1)?
+        b.add(.Get, "/v1/models", 2)?
+        b.add(.Post, "/v1/audio/transcriptions", 3)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.match_status != 200 { return http.Response.status_json(req.match_status) }
+        if req.route_id == 1 { return http.Response.text(200, "ok\n") }
+        if !engine.api_key.is_empty() && !((req.bearer() ?? "") == engine.api_key) {
+            return error(401, "invalid_api_key", "missing or wrong API key")
+        }
+        if req.route_id == 2 { return models_response(engine) }
+        transcriptions(engine, req)
+    }
+}
+
+@derive(std.Json)
+pub struct ModelInfo { id: str, object: str, owned_by: str, languages: Vec<str> }
+
+@derive(std.Json)
+pub struct ModelList { object: str, data: Vec<ModelInfo> }
+
+priv fn models_response(engine: Engine) -> http.Response {
+    let data: Vec<ModelInfo> = [ModelInfo { id: "tinyasr", object: "model", owned_by: "tinyasr", languages: engine.langs.clone() }]
+    http.Response.json(200, ModelList { object: "list", data })
+}
+
+@derive(std.Json)
+pub struct ErrorInfo { message: str, r#type: str }
+
+@derive(std.Json)
+pub struct ErrorBody { error: ErrorInfo }
+
+/// OpenAI's error shape, which its client libraries read.
+priv fn error(status: u16, kind: str, why: str) -> http.Response {
+    http.Response.json(status, ErrorBody { error: ErrorInfo { message: why.clone(), r#type: kind.clone() } })
+}
+
+priv fn refuse(why: str) -> http.Response { error(400, "invalid_request_error", why) }
+
+priv fn transcriptions(engine: Engine, req: http.Request) -> http.Response needs { Tiny, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(boundary) = boundary_of(req.header("content-type") ?? "") else { return refuse("expected multipart/form-data") }
+    let body = req.body_bytes()
+    let parsed = try parse_multipart(body, boundary)
+    let parts = match move parsed {
+        .Ok(p) => p,
+        .Err(e) => return refuse(e.why),
+    }
+    let language = ""
+    let format = "json"
+    let file: Option<u64> = .None
+    for i in 0..parts.len() {
+        let value = body[parts[i].start..parts[i].end]
+        if parts[i].name == "file" {
+            file = .Some(i)
+        } else if parts[i].name == "language" {
+            language = std.text.from_utf8_lossy(value).trim().clone()
+        } else if parts[i].name == "response_format" {
+            format = std.text.from_utf8_lossy(value).trim().clone()
+        }
+    }
+    let .Some(at) = file else { return refuse("missing 'file' field") }
+    let known = format == "json" || format == "text" || format == "srt" || format == "vtt" || format == "verbose_json"
+    if !known { return refuse("response_format must be json, text, srt, vtt or verbose_json") }
+    if !language.is_empty() && engine.find(language) is .None {
+        return refuse("language '$language' is not available; loaded: ${std.text.join(engine.langs, ", ")}")
+    }
+
+    let decoded = try { decode_audio(body[parts[at].start..parts[at].end])? } catch {
+        BadAudio { why } => return refuse(why),
+        std.sys.IoError { .. } => return error(500, "server_error", "cannot process the upload"),
+    }
+    let ran = try engine.transcribe(decoded, language)
+    let result = match move ran {
+        .Ok(t) => t,
+        .Err(e) => return error(500, "server_error", e.why),
+    }
+    if format == "text" { return http.Response.text(200, "${plain_text(result.words)}\n") }
+    if format == "srt" { return http.Response.text(200, srt(result.words)) }
+    if format == "vtt" { return http.Response.with_content_type(http.Response.text(200, vtt(result.words)), "text/vtt; charset=utf-8") }
+    if format == "verbose_json" {
+        return http.Response.json(200, verbose(result, decoded.len().to_f64() / 16000.0))
+    }
+    http.Response.json(200, TextBody { text: plain_text(result.words) })
+}

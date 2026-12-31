@@ -1,0 +1,33 @@
+/// Decoding any uploaded audio or video to 16 kHz mono float with ffmpeg.
+namespace sangscription
+
+pub struct BadAudio { why: str }
+
+/// Longest recording decoded from one upload, in seconds.
+pub const MAX_SECONDS: str = "14400"
+
+/// Container formats ffmpeg may open. Playlist formats (hls, concat) are left out on purpose:
+/// an uploaded playlist could otherwise make the server read its own files.
+const FORMATS: str = "wav,w64,aiff,caf,mp3,aac,flac,ogg,mov,matroska,amr,asf,mpeg,mpegts,avi"
+
+pub fn decode_audio(data: [u8]) -> Vec<f32> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { BadAudio, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("sangscription")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let input = dir.join("upload")?
+    let output = dir.join("audio.f32")?
+    std.sys.Fs.write(input, data.to_vec())?
+    let argv: Vec<str> = []
+    for a in ["ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-i"] {
+        argv.push(a.clone())
+    }
+    argv.push(input.clone())
+    for a in ["-vn", "-t", MAX_SECONDS, "-ac", "1", "-ar", "16000", "-f", "f32le"] { argv.push(a.clone()) }
+    argv.push(output.clone())
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(std.sys.argv_command(argv))
+    if ran is .None { fail BadAudio { why: "ffmpeg could not decode this file" } }
+    let raw = std.sys.Fs.read(output)?
+    let samples = Vec.with_capacity<f32>(raw.len() / 4)
+    let reader = std.bytes.Reader.new(raw)
+    while reader.u32_le() is .Some(bits) { samples.push(std.f32.from_bits(bits)) }
+    samples
+}

@@ -1,0 +1,50 @@
+class Sangscription < Formula
+  desc "OpenAI-compatible audio transcription server, running tinyasr locally"
+  homepage "https://github.com/phimage/Sangscription"
+  version "@VERSION@"
+  license "MIT"
+
+  depends_on "ffmpeg"
+
+  on_macos do
+    depends_on arch: :arm64
+    depends_on macos: :sequoia
+
+    url "https://github.com/phimage/Sangscription/releases/download/v@VERSION@/sangscription-macos-arm64.tar.gz"
+    sha256 "@SHA_MACOS_ARM64@"
+  end
+
+  on_linux do
+    on_intel do
+      url "https://github.com/phimage/Sangscription/releases/download/v@VERSION@/sangscription-linux-x86_64.tar.gz"
+      sha256 "@SHA_LINUX_X86_64@"
+    end
+    on_arm do
+      url "https://github.com/phimage/Sangscription/releases/download/v@VERSION@/sangscription-linux-arm64.tar.gz"
+      sha256 "@SHA_LINUX_ARM64@"
+    end
+  end
+
+  def install
+    bin.install "sangscription", "sangscription-models"
+  end
+
+  def caveats
+    <<~EOS
+      Download the speech models before the first start:
+        sangscription-models
+    EOS
+  end
+
+  service do
+    run opt_bin/"sangscription"
+    environment_variables PATH: std_service_path_env
+    keep_alive true
+    log_path var/"log/sangscription.log"
+    error_log_path var/"log/sangscription.log"
+  end
+
+  test do
+    assert_match "usage: sangscription", shell_output("#{bin}/sangscription --help 2>&1")
+  end
+end

@@ -1,0 +1,27 @@
+/// C bindings to the tinyasr static library (tinyasr.h and tinylid.h).
+namespace sangscription
+
+@repr(transparent) @derive(Copy)
+pub struct Models { priv raw: u64 }
+
+@repr(transparent) @derive(Copy)
+pub struct FileRun { priv raw: u64 }
+
+@repr(transparent) @derive(Copy)
+pub struct Lid { priv raw: u64 }
+
+pub extern service Tiny {
+    fn load_file(asr: std.ffi.CStr, vad: std.ffi.CStr, mut err: [u8]) -> Option<Models> = "tinyasr_load_file"
+    fn set_para_file(m: Models, path: std.ffi.CStr, mut err: [u8]) -> i32 = "tinyasr_set_para_file"
+    fn set_threads(m: Models, threads: u32) = "tinyasr_set_threads"
+    fn lang_count(m: Models) -> u32 = "tinyasr_lang_count"
+    fn lang(m: Models, i: u32) -> Option<std.ffi.CStr> = "tinyasr_lang"
+    fn file_new(m: Models, lang: std.ffi.CStr, beam: u32, mut err: [u8]) -> Option<FileRun> = "tinyasr_file_new"
+    fn file_push(f: FileRun, pcm: [f32]) = "tinyasr_file_push"
+    fn file_finish(f: FileRun) = "tinyasr_file_finish"
+    fn file_next(f: FileRun) -> Option<std.ffi.CStr> = "tinyasr_file_next"
+    fn file_free(f: FileRun) = "tinyasr_file_free"
+    fn lid_load(model: [u8]) -> Option<Lid> = "tinylid_load"
+    fn lid_set_vad(m: Lid, vad: [u8]) -> i32 = "tinylid_set_vad"
+    fn lid_detect(m: Lid, audio: [f32], candidates: std.ffi.CStr, mut lang_out: [u8], mut p: f32) -> i32 = "tinylid_detect"
+}

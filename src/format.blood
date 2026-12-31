@@ -1,0 +1,115 @@
+/// Grouping words into segments, and the response formats of /v1/audio/transcriptions.
+namespace sangscription
+
+pub struct Segment { start: f64, end: f64, text: str }
+
+/// A segment ends at sentence punctuation, at a pause of 0.8 s, or after 12 s.
+pub fn segments(words: [Word]) -> Vec<Segment> {
+    let out: Vec<Segment> = []
+    let text = ""
+    let start: f64 = 0.0
+    let end: f64 = 0.0
+    for i in 0..words.len() {
+        let w = words[i].text.trim().clone()
+        if !w.is_empty() {
+            if text.is_empty() { start = words[i].start } else { text.push(" ") }
+            text.push(w)
+            end = words[i].end
+        }
+        let sentence = w.ends_with(".") || w.ends_with("?") || w.ends_with("!") || w.ends_with("。") || w.ends_with("？") || w.ends_with("！")
+        let paused = i + 1 < words.len() && words[i + 1].start - words[i].end > 0.8
+        if !text.is_empty() && (sentence || paused || end - start > 12.0 || i + 1 == words.len()) {
+            out.push(Segment { start, end, text: std.mem.take(mut text) })
+        }
+    }
+    out
+}
+
+pub fn plain_text(words: [Word]) -> str {
+    let out = ""
+    for part in segments(words) {
+        if !out.is_empty() { out.push(" ") }
+        out.push(part.text)
+    }
+    out
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `HH:MM:SS,mmm` for SRT, with `.` for VTT.
+pub fn timestamp(seconds: f64, mark: str) -> str {
+    let ms = (seconds * 1000.0 + 0.5).to_u64()
+    let frac = ms % 1000
+    let pad = if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }
+    "${two(ms / 3600000)}:${two(ms / 60000 % 60)}:${two(ms / 1000 % 60)}$mark$pad$frac"
+}
+
+pub fn srt(words: [Word]) -> str {
+    let out = ""
+    let n: u64 = 1
+    for s in segments(words) {
+        out.push("$n\n${timestamp(s.start, ",")} --> ${timestamp(s.end, ",")}\n${s.text}\n\n")
+        n += 1
+    }
+    out
+}
+
+pub fn vtt(words: [Word]) -> str {
+    let out = "WEBVTT\n\n"
+    for s in segments(words) {
+        out.push("${timestamp(s.start, ".")} --> ${timestamp(s.end, ".")}\n${s.text}\n\n")
+    }
+    out
+}
+
+@derive(std.Json)
+pub struct TextBody { text: str }
+
+@derive(std.Json)
+pub struct VerboseSegment { id: u64, start: f64, end: f64, text: str }
+
+@derive(std.Json)
+pub struct VerboseWord { word: str, start: f64, end: f64 }
+
+@derive(std.Json)
+pub struct Verbose {
+    task: str,
+    language: str,
+    duration: f64,
+    text: str,
+    segments: Vec<VerboseSegment>,
+    words: Vec<VerboseWord>,
+}
+
+pub fn verbose(t: Transcript, duration: f64) -> Verbose {
+    let parts: Vec<VerboseSegment> = []
+    for s in segments(t.words) {
+        parts.push(VerboseSegment { id: parts.len(), start: s.start, end: s.end, text: s.text.clone() })
+    }
+    let words: Vec<VerboseWord> = []
+    for i in 0..t.words.len() {
+        let w = t.words[i].text.trim().clone()
+        if !w.is_empty() { words.push(VerboseWord { word: move w, start: t.words[i].start, end: t.words[i].end }) }
+    }
+    Verbose { task: "transcribe", language: t.language.clone(), duration, text: plain_text(t.words), segments: parts, words }
+}
+
+test "timestamps" {
+    assert timestamp(0.0, ",") == "00:00:00,000"
+    assert timestamp(3723.045, ".") == "01:02:03.045"
+}
+
+test "words are grouped into sentences and pauses" {
+    let words: Vec<Word> = [
+        Word { text: "Hello", start: 0.0, end: 0.4 },
+        Word { text: "there.", start: 0.5, end: 0.9 },
+        Word { text: "Bye", start: 1.0, end: 1.2 },
+        Word { text: "now", start: 3.0, end: 3.4 },
+    ]
+    let parts = segments(words)
+    assert parts.len() == 3
+    assert parts[0].text == "Hello there."
+    assert parts[2].text == "now"
+    assert plain_text(words) == "Hello there. Bye now"
+    assert srt(words).starts_with("1\n00:00:00,000 --> 00:00:00,900\nHello there.\n")
+}

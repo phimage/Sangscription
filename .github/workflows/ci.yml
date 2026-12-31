@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.28"
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: macos-arm64, runner: macos-15 }
+          - { target: linux-x86_64, runner: ubuntu-24.04 }
+          - { target: linux-arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install ffmpeg
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            command -v ffmpeg || brew install ffmpeg
+          else
+            sudo apt-get update && sudo apt-get install -y ffmpeg
+          fi
+
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Build tinyasr and unpack the English model
+        run: scripts/setup.sh en-ru-uk
+
+      - name: Test
+        run: blood test
+
+      - name: Lint
+        run: blood lint
+
+      - name: Build
+        run: blood build sangscription.main -o sangscription
+
+      - name: Smoke test
+        run: scripts/smoke.sh
+
+      - name: Package
+        run: |
+          name="sangscription-${{ matrix.target }}"
+          mkdir -p "$name"
+          cp sangscription scripts/sangscription-models README.md LICENSE "$name/"
+          cp vendor/tinyasr/LICENSE "$name/LICENSE.tinyasr"
+          tar -czf "$name.tar.gz" "$name"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sangscription-${{ matrix.target }}
+          path: sangscription-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          sha() { awk -v f="sangscription-$1.tar.gz" '$2 == f { print $1 }' SHA256SUMS.txt; }
+          sed -e "s/@VERSION@/${GITHUB_REF_NAME#v}/g" \
+              -e "s/@SHA_MACOS_ARM64@/$(sha macos-arm64)/" \
+              -e "s/@SHA_LINUX_X86_64@/$(sha linux-x86_64)/" \
+              -e "s/@SHA_LINUX_ARM64@/$(sha linux-arm64)/" \
+              ../packaging/sangscription.rb.in > sangscription.rb
+          cp ../install.sh .
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes ./*

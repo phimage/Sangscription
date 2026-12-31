@@ -1,0 +1,15 @@
+Package {
+    name: "sangscription",
+    entry: "sangscription.main",
+    deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }],
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] },
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] },
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] },
+    ],
+    ffi: Ffi {
+        symbols: ["tinyasr_*", "tinylid_*"],
+        macos: Link { libs: ["tinyasr"], lib_dirs: ["vendor/tinyasr/target/release"] },
+        linux: Link { libs: ["tinyasr"], lib_dirs: ["vendor/tinyasr/target/release"] },
+    },
+}
