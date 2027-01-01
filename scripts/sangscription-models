@@ -70,16 +70,22 @@ fetch() { # file name without .gz
     [ -n "$want" ] || { echo "unknown model: $1 (see: sangscription-models list)" >&2; exit 1; }
     [ -f "$dir/$1" ] && return 0
     echo "downloading $1"
-    curl -fL --proto '=https' --retry 3 -# -o "$tmp/$1.gz" "$BASE/$1.gz"
+    curl -fL --proto '=https' --retry 3 "$progress" -o "$tmp/$1.gz" "$BASE/$1.gz"
     [ "$(hash_of "$tmp/$1.gz")" = "$want" ] || { echo "checksum mismatch for $1.gz" >&2; exit 1; }
     gunzip -c "$tmp/$1.gz" > "$tmp/$1"
-    mv "$tmp/$1" "$dir/$1"
+    rm "$tmp/$1.gz"
 }
 
 [ $# -gt 0 ] || set -- en-ru-uk fr-de
 mkdir -p "$dir"
+# A progress bar on a terminal; in a log file, errors only.
+if [ -t 2 ]; then progress=-#; else progress=-sS; fi
 tmp=$(mktemp -d "$dir/.download.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 for name in silero_vad.onnx tinylid.bin tinypar.tpar; do fetch "$name"; done
 for name in "$@"; do fetch "$name.tzf"; done
+# Install only once everything has arrived, so an interrupted run leaves no partial set.
+for file in "$tmp"/*; do
+    if [ -f "$file" ]; then mv "$file" "$dir/"; fi
+done
 echo "models are in $dir"

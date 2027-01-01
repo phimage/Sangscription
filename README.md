@@ -18,6 +18,10 @@ distributions are untested). `ffmpeg` must be on `PATH`.
 
     brew install phimage/tap/sangscription
     brew services start sangscription    # optional: run in the background
+    tail -f "$(brew --prefix)/var/log/sangscription.log"
+
+The first start downloads the speech models (about 80 MB); the log shows the download, then the
+server URL.
 
 **By hand:** download the archive for your system from
 [Releases](https://github.com/phimage/Sangscription/releases), check it against `SHA256SUMS.txt`,
@@ -26,10 +30,11 @@ and put the two programs on your `PATH`. macOS quarantines browser downloads:
 
 ## Run
 
-    sangscription-models             # once: en/ru/uk and fr/de, checksum-verified
     sangscription                    # http://127.0.0.1:8000
 
-Other languages: `sangscription-models list`, then `sangscription-models en-fa ja zh`.
+The first start downloads the en/ru/uk and fr/de models, checksum-verified, unless `--models` is
+given. Other languages: `sangscription-models list`, then `sangscription-models en-fa ja zh`, and
+restart the server.
 
 ## Build from source
 

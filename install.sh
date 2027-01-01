@@ -37,4 +37,4 @@ install -m 755 "$tmp/sangscription-$target/sangscription-models" "$prefix/bin/sa
 echo "installed to $prefix/bin"
 case ":$PATH:" in *":$prefix/bin:"*) ;; *) echo "add it to your PATH: export PATH=\"$prefix/bin:\$PATH\"" ;; esac
 command -v ffmpeg >/dev/null 2>&1 || echo "ffmpeg is required and was not found: install it with your package manager"
-echo "next: sangscription-models && sangscription"
+echo "next: sangscription   (the first start downloads the models, about 80 MB)"

@@ -31,8 +31,12 @@ class Sangscription < Formula
 
   def caveats
     <<~EOS
-      Download the speech models before the first start:
-        sangscription-models
+      Start in the background, at http://127.0.0.1:8000:
+        brew services start sangscription
+      The first start downloads the speech models (about 80 MB). Follow it with:
+        tail -f #{var}/log/sangscription.log
+      Then try it:
+        curl http://127.0.0.1:8000/v1/audio/transcriptions -F file=@audio.mp3 -F model=whisper-1
     EOS
   end
 
